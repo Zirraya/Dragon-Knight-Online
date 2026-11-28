@@ -10,8 +10,10 @@ public record LoginCharacter(string Name, int Level, int Map, int Template, byte
     public IReadOnlyList<LoginEquipment> Equipment { get; init; } = [];
 }
 
+internal readonly record struct AdminCharacterState(int Level, int Experience, int HitPoints, int Mana, int MovementSpeed);
+
 internal record WorldCharacter(int Id, string Name, int Level, int Map, int Template, byte[]? Appearance,
-    float X, float Y, float Z, int HitPoints, int Mana, int Experience)
+    float X, float Y, float Z, int HitPoints, int Mana, int Experience, int MovementSpeed)
 {
     public IReadOnlyList<CharacterItem> Inventory { get; init; } = [];
     public byte[]? Quickbar { get; init; }
@@ -50,8 +52,14 @@ public partial class CharacterRepository
         [58508] = 41023,
         [58509] = 41022
     };
-    internal static readonly HashSet<ushort> DragonContractItems =
+    internal static readonly HashSet<ushort> YoungDragonContractItems =
         [41018, 41019, 41020, 41021, 41022, 41023, 41024];
+    internal static readonly HashSet<ushort> AdultDragonContractItems =
+        [41010, 41011, 41012, 41014, 41015, 41016, 41017,
+         41501, 41502, 41503, 41504, 41505, 41506, 41507,
+         41511, 41512, 41513, 41514, 41515, 41516, 41517, 41033];
+    internal static readonly HashSet<ushort> DragonContractItems =
+        [.. YoungDragonContractItems, .. AdultDragonContractItems];
     internal static readonly HashSet<ushort> DragonFeedItems =
         [38001, 38021, 38022, 38023, 54391, 54392, 54427, 54441, 54477, 54892];
     internal static readonly IReadOnlyDictionary<ushort, byte> DragonFeedGrowth = new Dictionary<ushort, byte>
@@ -67,7 +75,7 @@ public partial class CharacterRepository
 
     internal static bool IsGrowingDragon(ushort itemId) => itemId == StarterDragonEgg
         || itemId == YoungSilverDragonItem || HatchlingDragonItems.Contains(itemId)
-        || DragonContractItems.Contains(itemId);
+        || YoungDragonContractItems.Contains(itemId);
 
     internal static bool Delete(string username, string characterName)
     {
@@ -232,10 +240,7 @@ public partial class CharacterRepository
         cmd.ExecuteNonQuery();
 
         int characterId = checked((int)cmd.LastInsertedId);
-        GrantStarterItems(cmd, characterId);
         GrantStarterEquipment(cmd, characterId, template);
-        GrantStarterEgg(cmd, characterId);
-        GrantStarterDragonEssence(cmd, characterId);
         transaction.Commit();
         return true;
     }
@@ -248,7 +253,8 @@ public partial class CharacterRepository
         cmd.CommandText = """
             SELECT id, name, COALESCE(level, 1), COALESCE(map, 1), COALESCE(class_id, 1),
                    wire_appearance, COALESCE(x, 100), COALESCE(y, 200), COALESCE(z, 0),
-                   COALESCE(hp, 100), COALESCE(mp, 100), COALESCE(exp, 0), quickbar, silver, starter_egg_granted
+                   COALESCE(hp, 100), COALESCE(mp, 100), COALESCE(exp, 0), COALESCE(movement_speed, 700),
+                   quickbar, silver, starter_egg_granted
             FROM characters
             WHERE account_id = @accountId AND name = @name
             ORDER BY id
@@ -258,7 +264,6 @@ public partial class CharacterRepository
         cmd.Parameters.AddWithValue("@name", name);
 
         WorldCharacter character;
-        bool eggGranted;
         using (var reader = cmd.ExecuteReader())
         {
             if (!reader.Read())
@@ -270,34 +275,37 @@ public partial class CharacterRepository
                 reader.GetInt32(3), reader.GetInt32(4), reader.IsDBNull(5) ? null : reader.GetFieldValue<byte[]>(5),
                 reader.GetFloat(6), reader.GetFloat(7), reader.GetFloat(8),
                 Math.Max(reader.GetInt32(9), progression.HitPoints),
-                Math.Max(reader.GetInt32(10), progression.Mana), reader.GetInt32(11))
+                Math.Max(reader.GetInt32(10), progression.Mana), reader.GetInt32(11),
+                Math.Clamp(reader.GetInt32(12), 100, 10_000))
             {
-                Quickbar = reader.IsDBNull(12) ? null : reader.GetFieldValue<byte[]>(12),
-                Silver = reader.GetInt32(13)
+                Quickbar = reader.IsDBNull(13) ? null : reader.GetFieldValue<byte[]>(13),
+                Silver = reader.GetInt32(14)
             };
-            eggGranted = reader.GetBoolean(14);
         }
 
         EnsureInventoryTable(db);
         EnsureQuestTable(db);
-        GrantStarterItems(cmd, character.Id);
         GrantStarterEquipment(cmd, character.Id, character.Template);
-        if (!eggGranted)
-        {
-            using var transaction = db.BeginTransaction();
-            cmd.Transaction = transaction;
-            GrantStarterEgg(cmd, character.Id);
-            transaction.Commit();
-            cmd.Transaction = null;
-        }
-        using (var transaction = db.BeginTransaction())
-        {
-            cmd.Transaction = transaction;
-            GrantStarterDragonEssence(cmd, character.Id);
-            transaction.Commit();
-            cmd.Transaction = null;
-        }
         return character with { Inventory = ReadInventory(cmd, character.Id), Quests = ReadQuests(cmd, character.Id) };
+    }
+
+    internal static AdminCharacterState? GetAdminState(int characterId)
+    {
+        using var db = Database.Open();
+        EnsureCharacterColumns(db);
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            SELECT COALESCE(level, 1), COALESCE(exp, 0), COALESCE(hp, 100),
+                   COALESCE(mp, 100), COALESCE(movement_speed, 700)
+            FROM characters WHERE id = @id LIMIT 1
+            """;
+        cmd.Parameters.AddWithValue("@id", characterId);
+        using var reader = cmd.ExecuteReader();
+        return reader.Read()
+            ? new AdminCharacterState(Math.Clamp(reader.GetInt32(0), 1, CharacterProgression.MaxLevel),
+                Math.Max(0, reader.GetInt32(1)), Math.Max(0, reader.GetInt32(2)),
+                Math.Max(0, reader.GetInt32(3)), Math.Clamp(reader.GetInt32(4), 100, 10_000))
+            : null;
     }
 
     internal static bool TrySaveQuickbar(int characterId, byte[] data)
@@ -756,6 +764,7 @@ public partial class CharacterRepository
             EnsureColumn(db, "characters", "silver", "INT NOT NULL DEFAULT 0");
             EnsureColumn(db, "characters", "starter_egg_granted", "BOOLEAN NOT NULL DEFAULT FALSE");
             EnsureColumn(db, "characters", "starter_essence_granted", "BOOLEAN NOT NULL DEFAULT FALSE");
+            EnsureColumn(db, "characters", "movement_speed", "INT NOT NULL DEFAULT 700");
             characterColumnsReady = true;
         }
     }

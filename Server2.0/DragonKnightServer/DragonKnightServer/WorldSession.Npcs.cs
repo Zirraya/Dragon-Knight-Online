@@ -9,30 +9,45 @@ internal sealed partial class WorldSession
     private int silver = character.Silver;
 
     private static bool IsQuestReady(WorldQuest quest, QuestProgress progress) =>
-        quest.KillCount == 0 ? progress.Kills > 0 : progress.Kills >= quest.KillCount;
+        quest.QuestItem != 0
+            ? progress.Kills >= Math.Max(1, (int)quest.QuestItemCount)
+            : quest.KillCount == 0 || progress.Kills >= quest.KillCount;
 
-    private bool MarkTalkQuest(int rawNpcId)
+    private byte[][] CompleteTalkQuests(int rawNpcId)
     {
-        bool changed = false;
+        var packets = new List<byte[]>();
         foreach (var quest in WorldQuests.ForFaction(faction))
         {
-            if (quest.KillCount != 0 || quest.Finisher != rawNpcId
+            if (quest.KillCount != 0 || quest.QuestItem != 0 || quest.Finisher != rawNpcId
                 || !quests.TryGetValue(quest.Id, out var progress)
                 || progress.Completed || progress.Kills != 0)
                 continue;
 
-            if (CharacterRepository.TryMarkQuestTalked(character.Id, quest.Id))
-            {
-                quests[quest.Id] = progress with { Kills = 1 };
-                changed = true;
-            }
+            if (!CharacterRepository.TryMarkQuestTalked(character.Id, quest.Id))
+                continue;
+
+            progress = progress with { Kills = 1 };
+            quests[quest.Id] = progress;
+            var rewardItems = quest.RewardItems;
+            var completion = CharacterRepository.TryCompleteQuest(character.Id, quest,
+                WorldPackets.BackpackPageSize * WorldPackets.BackpackPageCount, rewardItems[0]);
+            if (completion is not { } result)
+                continue;
+
+            silver = result.Silver;
+            quests[quest.Id] = progress with { Completed = true };
+            foreach (var rewardItem in result.Items)
+                inventory[rewardItem.Slot] = rewardItem;
+            packets.Add(WorldPackets.CreateBackpackUpdate(character.Id, silver,
+                [.. result.Items.Select(item => (item.BackpackIndex, (CharacterItem?)item))]));
+            packets.AddRange(GainExperience(quest.EffectiveExperience));
         }
-        return changed;
+        return [.. packets];
     }
 
     internal byte[][] QuestStatePackets()
     {
-        var packets = new List<byte[]>();
+        var states = new Dictionary<int, byte>();
         foreach (var quest in WorldQuests.ForFaction(faction))
         {
             if (!IsQuestUnlocked(quest)
@@ -43,17 +58,25 @@ internal sealed partial class WorldSession
             bool accepted = quests.TryGetValue(quest.Id, out var progress);
             bool ready = accepted && IsQuestReady(quest, progress);
             if (!accepted)
-                packets.Add(WorldPackets.CreateQuestMarker(giverId, 1));
+            {
+                SetQuestMarkerState(states, giverId, 1);
+            }
             else if (quest.Finisher == quest.Giver)
-                packets.Add(WorldPackets.CreateQuestMarker(giverId, ready ? (byte)3 : (byte)2));
+                SetQuestMarkerState(states, giverId, ready ? (byte)3 : (byte)2);
             else
             {
-                packets.Add(WorldPackets.CreateQuestMarker(giverId, 0));
-                packets.Add(WorldPackets.CreateQuestMarker(NpcPopulation.IdOffset + quest.Finisher,
-                    ready ? (byte)3 : (byte)2));
+                SetQuestMarkerState(states, giverId, 0);
+                SetQuestMarkerState(states, NpcPopulation.IdOffset + quest.Finisher,
+                    ready ? (byte)3 : (byte)2);
             }
         }
-        return [.. packets];
+        return [.. states.Select(pair => WorldPackets.CreateQuestMarker(pair.Key, pair.Value))];
+    }
+
+    private static void SetQuestMarkerState(Dictionary<int, byte> states, int npcId, byte state)
+    {
+        if (!states.TryGetValue(npcId, out var previous) || state > previous)
+            states[npcId] = state;
     }
 
     internal byte[][] QuestJournalPackets()
@@ -121,7 +144,8 @@ internal sealed partial class WorldSession
         }
 
         int rawId = npc.Id - NpcPopulation.IdOffset;
-        bool talkedQuest = MarkTalkQuest(rawId);
+        var talkedQuestPackets = CompleteTalkQuests(rawId);
+        bool talkedQuest = talkedQuestPackets.Length > 0;
         var questsAtNpc = WorldQuests.ForFaction(faction)
             .Where(item =>
             {
@@ -140,9 +164,10 @@ internal sealed partial class WorldSession
         if (action == 0)
         {
             var options = questsAtNpc
-                .Select(item => ((ushort)1, item.Title))
+                .Select((item, index) => ((ushort)index, item.Title))
                 .ToArray();
             var packets = new List<byte[]> { WorldPackets.CreateNpcDialog(npcId, npc.Name, options) };
+            packets.AddRange(talkedQuestPackets);
             if (talkedQuest)
                 packets.AddRange(QuestJournalPackets());
             packets.Add(WorldPackets.CreateQuestMarker(npcId, QuestMarkerState(rawId)));
@@ -151,8 +176,21 @@ internal sealed partial class WorldSession
             return [.. packets];
         }
 
+        // The client normally sends a zero-based option index. A few builds
+        // send the one-based value only when it is outside the list range.
+        if (selection >= questsAtNpc.Length && selection > 0)
+            selection--;
+
+        // The client can resend the last dialog selection after a marker or
+        // quest state update. When the quest is no longer available, an empty
+        // response leaves the client waiting for a dialog packet and shows a
+        // generic protocol error. Close the dialog instead.
         if (selection < 0 || selection >= questsAtNpc.Length)
-            return [];
+        {
+            if (questsAtNpc.Length == 0)
+                return [WorldPackets.CloseNpcDialog()];
+            selection = 0;
+        }
 
         var quest = questsAtNpc[selection];
         var progress = quests.GetValueOrDefault(quest.Id);
@@ -245,8 +283,28 @@ internal sealed partial class WorldSession
                 return [];
             if (!CharacterRepository.TryAcceptQuest(character.Id, quest.Id))
                 return [];
-            quests[quest.Id] = new QuestProgress(0, false);
-            return [.. QuestJournalPackets(), .. QuestStatePackets(), WorldPackets.CloseNpcDialog()];
+            var acceptedQuestItem = CharacterRepository.TryGrantQuestItem(character.Id, quest.QuestItem,
+                quest.QuestItemCount, WorldPackets.BackpackPageSize * WorldPackets.BackpackPageCount);
+            if (quest.QuestItem != 0 && acceptedQuestItem is null)
+            {
+                CharacterRepository.TryAbandonQuest(character.Id, quest.Id);
+                return [];
+            }
+            if (acceptedQuestItem is { } acceptedItem)
+                inventory[acceptedItem.Slot] = acceptedItem;
+            int acceptedKills = 0;
+            while (acceptedKills < quest.QuestItemCount
+                && CharacterRepository.TryCountQuestKill(character.Id, quest.Id, acceptedKills))
+                acceptedKills++;
+            quests[quest.Id] = new QuestProgress(acceptedKills, false);
+            var acceptedPackets = new List<byte[]>();
+            if (acceptedQuestItem is { } item)
+                acceptedPackets.Add(WorldPackets.CreateBackpackUpdate(character.Id, silver,
+                    [(item.BackpackIndex, (CharacterItem?)item)]));
+            acceptedPackets.AddRange(QuestJournalPackets());
+            acceptedPackets.AddRange(QuestStatePackets());
+            acceptedPackets.Add(WorldPackets.CloseNpcDialog());
+            return [.. acceptedPackets];
         }
         if (opcode == Opcode.CompleteQuest)
         {
@@ -264,7 +322,7 @@ internal sealed partial class WorldSession
             if (completion is not { } result)
                 return [];
             silver = result.Silver;
-            if (result.Item is { } rewardItem)
+            foreach (var rewardItem in result.Items)
                 inventory[rewardItem.Slot] = rewardItem;
             var experiencePackets = GainExperience(quest.EffectiveExperience);
             quests[quest.Id] = progress with { Completed = true };
@@ -275,7 +333,7 @@ internal sealed partial class WorldSession
             if (quest.Finisher != quest.Giver)
                 clearedMarkers.Add(WorldPackets.CreateQuestMarker(NpcPopulation.IdOffset + quest.Finisher, 0));
             return [WorldPackets.CreateBackpackUpdate(character.Id, silver,
-                    result.Item is { } item ? [(item.BackpackIndex, (CharacterItem?)item)] : []),
+                    [.. result.Items.Select(item => (item.BackpackIndex, (CharacterItem?)item))]),
                 .. experiencePackets,
                 .. QuestJournalPackets(),
                 .. clearedMarkers,
@@ -343,6 +401,18 @@ internal sealed partial class WorldSession
         {
             if (!quests.TryGetValue(quest.Id, out var progress) || progress.Completed || quest.Monster != monsterTemplate
                 || progress.Kills >= quest.KillCount)
+                continue;
+            if (CharacterRepository.TryCountQuestKill(character.Id, quest.Id, progress.Kills))
+                quests[quest.Id] = progress with { Kills = progress.Kills + 1 };
+        }
+    }
+
+    internal void AddQuestItemDrop(ushort itemId)
+    {
+        foreach (var quest in WorldQuests.ForFaction(faction))
+        {
+            if (quest.QuestItem != itemId || !quests.TryGetValue(quest.Id, out var progress)
+                || progress.Completed || progress.Kills >= Math.Max(1, (int)quest.QuestItemCount))
                 continue;
             if (CharacterRepository.TryCountQuestKill(character.Id, quest.Id, progress.Kills))
                 quests[quest.Id] = progress with { Kills = progress.Kills + 1 };

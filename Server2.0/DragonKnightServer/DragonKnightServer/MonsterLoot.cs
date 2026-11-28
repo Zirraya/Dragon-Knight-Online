@@ -6,20 +6,21 @@ internal readonly record struct LootDrop(ushort ItemId, ushort StackLimit);
 
 internal static class MonsterLoot
 {
-    private const int DropMultiplier = 2;
-    private const int MaterialChance = 25;
-    private const int PotionChance = 10;
+    private const int MaterialChance = 50;
+    private const int PotionChance = 20;
+    private const ushort HealthPotionItemId = 10002;
+    private const ushort ManaPotionItemId = 10005;
     private static readonly IReadOnlyDictionary<ushort, LootDrop> Materials = LoadMaterials();
 
     internal static LootDrop? Roll(ushort template, int roll)
     {
         if (!Materials.TryGetValue(template, out var material))
             return null;
-        if (roll < MaterialChance * DropMultiplier)
+        if (roll < MaterialChance)
             return material;
-        if (roll < (MaterialChance + PotionChance) * DropMultiplier)
+        if (roll < MaterialChance + PotionChance)
             // Зелья восстановления здоровья и магии из item.bin имеют одинаковый лимит стопки.
-            return new LootDrop(roll % 2 == 0 ? (ushort)10002 : (ushort)10005, 100);
+            return new LootDrop(roll % 2 == 0 ? HealthPotionItemId : ManaPotionItemId, 100);
         return null;
     }
 

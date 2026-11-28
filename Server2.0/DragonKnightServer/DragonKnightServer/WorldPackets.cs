@@ -20,6 +20,49 @@ internal static partial class WorldPackets
     private const int WalkingSpeed = 700;
     private const int ElvenDragonFlightSpeed = 1800;
     public static IReadOnlyList<ushort> DragonSkills { get; } = [6961];
+    private static readonly IReadOnlyDictionary<ushort, ushort[]> DragonSkillSets =
+        new Dictionary<ushort, ushort[]>
+        {
+            [6003] = [4201, 4221, 4241, 4261, 4281, 4301, 4321, 4341],
+            [6004] = [4601, 4621, 4641, 4661, 4681, 4701, 4721, 4741],
+            [6005] = [4001, 4021, 4041, 4061, 4081, 4101, 4121, 21161],
+            [6006] = [4801, 4821, 4841, 4861, 4881, 4901, 4921, 4941],
+            [6007] = [4401, 4421, 4441, 4461, 4481, 4501, 4521, 4541],
+            [6008] = [5001, 5021, 5041, 5061, 5081, 5101, 5121, 5141],
+            [6009] = [21201, 5201, 5241, 5261, 5281, 5301, 5321, 5341],
+            [6011] = [4821, 5541, 5601],
+            [6012] = [4621, 5561, 5581],
+            [6013] = [4421, 5581, 5621],
+            [6014] = [5021, 5561, 5601],
+            [6015] = [5201, 5541, 5621],
+            [6016] = [4221, 5561, 5581],
+            [6017] = [4021, 5541, 5621]
+        };
+
+    internal static IReadOnlyList<ushort> DragonSkillsForItem(ushort itemId)
+    {
+        ushort model = itemId switch
+        {
+            41010 or 41511 => 6003,
+            41011 or 41512 => 6004,
+            41012 or 41513 => 6005,
+            41014 or 41514 => 6006,
+            41015 or 41515 => 6007,
+            41016 or 41516 => 6008,
+            41017 or 41517 => 6009,
+            41018 => 6011,
+            41019 => 6012,
+            41020 => 6013,
+            41021 => 6014,
+            41022 => 6015,
+            41023 => 6016,
+            41024 => 6017,
+            _ => 0
+        };
+        return model != 0 && DragonSkillSets.TryGetValue(model, out var skills)
+            ? [DragonSkills[0], .. skills]
+            : DragonSkills;
+    }
     private static readonly IReadOnlyDictionary<ushort, (ushort Template, string Name)> YoungDragonAppearances =
         new Dictionary<ushort, (ushort, string)>
         {
@@ -37,7 +80,19 @@ internal static partial class WorldPackets
             [41021] = (6014, "Молодой Черный дракон"),
             [41022] = (6015, "Молодой Бронзовый дракон"),
             [41023] = (6016, "Молодой Серебряный дракон"),
-            [41024] = (6017, "Молодой Золотой дракон")
+            [41024] = (6017, "Молодой Золотой дракон"),
+            [41010] = (6003, "Серебряный дракон"), [41011] = (6004, "Белый дракон"),
+            [41012] = (6005, "Золотой дракон"), [41014] = (6006, "Красный дракон"),
+            [41015] = (6007, "Синий дракон"), [41016] = (6008, "Чёрный дракон"),
+            [41017] = (6009, "Бронзовый дракон"),
+            [41501] = (6501, "Серебряный дракон — клятва"), [41502] = (6502, "Белый дракон — клятва"),
+            [41503] = (6503, "Золотой дракон — клятва"), [41504] = (6504, "Красный дракон — клятва"),
+            [41505] = (6505, "Синий дракон — клятва"), [41506] = (6506, "Чёрный дракон — клятва"),
+            [41507] = (6507, "Бронзовый дракон — клятва"),
+            [41511] = (6511, "Серебряный дракон — союз"), [41512] = (6512, "Белый дракон — союз"),
+            [41513] = (6513, "Золотой дракон — союз"), [41514] = (6514, "Красный дракон — союз"),
+            [41515] = (6515, "Синий дракон — союз"), [41516] = (6516, "Чёрный дракон — союз"),
+            [41517] = (6517, "Бронзовый дракон — союз"), [41033] = (6018, "Эльфийский дракон")
         };
     private static readonly (ushort Id, int Value)[] BattleDragonAttributes =
     [
@@ -110,7 +165,7 @@ internal static partial class WorldPackets
         WriteInt32(writer, character.Id);
         WriteUInt16(writer, 5);
         WriteVitalAttributes(writer, character);
-        WriteAttribute(writer, 0x24, WalkingSpeed);
+        WriteAttribute(writer, 0x24, character.MovementSpeed);
         // В 0x0D92 отметка времени записана в little-endian.
         writer.Write(Environment.TickCount);
     });
@@ -129,16 +184,15 @@ internal static partial class WorldPackets
         WriteAttribute(writer, 0x12, stats.Constitution);
         WriteAttribute(writer, 0x13, stats.Intellect);
         WriteAttribute(writer, 0x14, stats.Potential);
-        WriteAttribute(writer, 0x18,
-            CharacterProgression.ExperienceWithinLevel(character.Experience, character.Level));
+        WriteAttribute(writer, 0x18, character.Experience);
         writer.Write(Environment.TickCount);
     });
 
     public static byte[] CreatePositionUpdate(int characterId, (int X, int Y, int Z) position, ushort movementMode,
-        bool standing = false, bool mounted = false)
+        bool standing = false, bool mounted = false, int? movementSpeed = null)
     {
         int tick = Environment.TickCount;
-        int speed = mounted ? ElvenDragonFlightSpeed : WalkingSpeed;
+        int speed = mounted ? ElvenDragonFlightSpeed : movementSpeed ?? WalkingSpeed;
         return Build(Opcode.PlayerPosition, writer =>
         {
             WriteInt32(writer, characterId);
@@ -209,8 +263,9 @@ internal static partial class WorldPackets
             (0, character.Level), (0x11, stats.Strength), (0x12, stats.Constitution),
             (0x13, stats.Intellect), (0x14, stats.Potential), (0x15, 100), (0x16, 1),
             (0x17, 0),
-            (0x18, CharacterProgression.ExperienceWithinLevel(character.Experience, character.Level)),
-            (0x19, 0), (0x1A, 0), (0x1B, 0), (0x1C, 0),
+            (0x18, character.Experience),
+            (0x19, 0),
+            (0x1A, 0), (0x1B, 0), (0x1C, 0),
             (0x2B, 0), (0x2C, 0), (0x2D, 0), (0x2E, 0), (0x2F, 0)
         ];
         WriteUInt16(writer, (ushort)attributes.Length);
@@ -262,7 +317,8 @@ internal static partial class WorldPackets
     internal static byte[] CreateInventory(int characterId, int silver, IEnumerable<CharacterItem> inventory, int tick)
     {
         var items = inventory.Where(item => item.BackpackIndex < BackpackPageSize * BackpackPageCount)
-            .ToDictionary(item => item.BackpackIndex);
+            .GroupBy(item => item.BackpackIndex)
+            .ToDictionary(group => group.Key, group => group.Last());
         return CreateBackpackUpdate(characterId, silver, Enumerable.Range(0, BackpackPageSize * BackpackPageCount)
             .Select(index => ((ushort)index, items.GetValueOrDefault((ushort)index))), tick);
     }
@@ -351,7 +407,8 @@ internal static partial class WorldPackets
         : itemId == CharacterRepository.YoungSilverDragonItem
             || itemId == CharacterRepository.StarterDragonEgg
             || CharacterRepository.HatchlingDragonItems.Contains(itemId)
-            ? GrowingDragonType : (byte)0;
+            ? GrowingDragonType
+            : CharacterRepository.DragonContractItems.Contains(itemId) ? BattleDragonType : (byte)0;
 
     public static byte[] CreateDragonSlots(int characterId, IEnumerable<CharacterItem> inventory, ushort? activeBattleItem = null) =>
         Build(Opcode.DragonSlots, writer =>
@@ -698,7 +755,7 @@ internal static partial class WorldPackets
 
     private static void WriteBattleDragonAttributes(BinaryWriter writer, ushort itemId)
     {
-        var attributes = CharacterRepository.DragonContractItems.Contains(itemId)
+        var attributes = CharacterRepository.YoungDragonContractItems.Contains(itemId)
             ? YoungDragonAttributes : BattleDragonAttributes;
         WriteUInt16(writer, (ushort)attributes.Length);
         foreach (var (id, value) in attributes)

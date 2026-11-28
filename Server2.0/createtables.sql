@@ -33,6 +33,7 @@ CREATE TABLE characters
     silver INT NOT NULL DEFAULT 0,
     starter_egg_granted BOOLEAN NOT NULL DEFAULT FALSE,
     starter_essence_granted BOOLEAN NOT NULL DEFAULT FALSE,
+    movement_speed INT NOT NULL DEFAULT 700,
 
 
     level INT DEFAULT 1,

@@ -97,7 +97,10 @@ public class ClientSession
     private async Task Dispatch(byte[] packet, int size)
     {
         if (world is not null)
+        {
+            await SendPackets(world.RefreshAdminChanges());
             await SendPackets(world.CollectCreatureRespawns(Environment.TickCount64));
+        }
 
         if (size == 2)
         {

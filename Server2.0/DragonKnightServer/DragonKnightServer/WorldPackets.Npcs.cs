@@ -51,20 +51,17 @@ internal static partial class WorldPackets
                 : quest.TargetX > 0 && quest.TargetY > 0
                     ? $" Цель: {quest.TargetName} (X: {quest.TargetX / 100}, Y: {quest.TargetY / 100})."
                     : $" Цель: {quest.TargetName}.";
-            string progressText = quest.KillCount > 0
-                ? $" Убито: {Math.Clamp(progress.Kills, 0, quest.KillCount)}/{quest.KillCount}."
-                : string.Empty;
-            string objective = quest.Objective + progressText + targetName;
+            string progressText = quest.QuestItem != 0
+                ? $" Собрано предметов: {Math.Clamp(progress.Kills, 0, Math.Max(1, (int)quest.QuestItemCount))}/{Math.Max(1, (int)quest.QuestItemCount)}."
+                : quest.KillCount > 0
+                    ? $" Убито: {Math.Clamp(progress.Kills, 0, quest.KillCount)}/{quest.KillCount}."
+                    : string.Empty;
+            string rewardText = $" Награда: {quest.RewardItemLabel} x{quest.RewardItemCount}, "
+                + $"{quest.EffectiveExperience} опыта и {quest.Reward} серебра.";
+            string objective = quest.Objective + progressText + targetName + rewardText;
             WriteQuestString(writer, objective);
             writer.Write((byte)0);
             WriteInt32(writer, state);
-            // The client expects a fixed details section after the objective.
-            // The first quest uses the shorter 234-byte section captured in
-            // the client trace. Other quest records use 257 bytes.
-            // Every captured quest-details packet reserves five objective
-            // records, including quests without a map link. The client uses
-            // this count when it attaches the progress packet to the journal.
-            WriteUInt16(writer, 5);
             int tailPadding = quest.Id == 114001 ? 223 : 246;
             WriteQuestTail(writer, quest, tailPadding);
             WriteInt32(writer, Environment.TickCount);
@@ -85,16 +82,17 @@ internal static partial class WorldPackets
             }
         }
 
-        byte[] objectiveBytes = objectives.ToArray();
-        writer.Write(objectiveBytes);
-
         var rewardItems = quest.RewardItems.Take(6).ToArray();
         bool hasChoices = rewardItems.Length > 1;
         int rewardHeaderLength = hasChoices ? 14 : 16;
         int fixedItemMetadataLength = hasChoices ? 12 : 14;
         int rewardSectionLength = rewardHeaderLength + 4 + 2 + fixedItemMetadataLength
             + Math.Max(0, rewardItems.Length - 1) * 6 + 2 * sizeof(int);
-        int padding = Math.Max(0, length - objectiveBytes.Length - rewardSectionLength);
+        byte[] objectiveBytes = objectives.ToArray();
+        int padding = Math.Max(0, length - objectiveBytes.Length - rewardSectionLength - sizeof(ushort));
+        // The client stores the number of additional reward choices here.
+        // A single reward therefore uses zero and produces one visible tab.
+        WriteUInt16(writer, checked((ushort)(rewardItems.Length - 1)));
         WriteUInt16(writer, 1);
         writer.Write(new byte[rewardHeaderLength - sizeof(ushort)]);
         WriteInt32(writer, rewardItems[0]);
@@ -116,9 +114,10 @@ internal static partial class WorldPackets
         }
         WriteInt32(writer, quest.EffectiveExperience);
         WriteInt32(writer, quest.Reward);
+        writer.Write(objectiveBytes);
         writer.Write(new byte[padding]);
 
-        int written = objectiveBytes.Length + rewardSectionLength + padding;
+        int written = objectiveBytes.Length + rewardSectionLength + padding + sizeof(ushort);
         if (written < length)
             writer.Write(new byte[length - written]);
     }

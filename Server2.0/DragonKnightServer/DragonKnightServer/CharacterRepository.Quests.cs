@@ -5,7 +5,10 @@ namespace DragonKnightServer.Database;
 
 public partial class CharacterRepository
 {
-    internal readonly record struct QuestCompletionResult(int Silver, CharacterItem? Item);
+    internal readonly record struct QuestCompletionResult(int Silver, IReadOnlyList<CharacterItem> Items)
+    {
+        internal CharacterItem? Item => Items.FirstOrDefault();
+    }
     private static bool questTableReady;
 
     private static void EnsureQuestTable(MySqlConnection db)
@@ -130,6 +133,40 @@ public partial class CharacterRepository
             INSERT INTO character_quests (character_id, quest_id) VALUES (@id, @quest)
             """);
 
+    internal static CharacterItem? TryGrantQuestItem(int characterId, ushort itemId, ushort quantity, int backpackCapacity)
+    {
+        if (itemId == 0 || quantity == 0)
+            return null;
+        try
+        {
+            using var db = Database.Open();
+            using var tx = db.BeginTransaction();
+            using var cmd = db.CreateCommand();
+            cmd.Transaction = tx;
+            var inventory = ReadInventory(cmd, characterId, forUpdate: true);
+            var stack = inventory.FirstOrDefault(item => item.ItemId == itemId
+                && item.BackpackIndex < backpackCapacity
+                && item.Quantity <= ushort.MaxValue - quantity);
+            if (stack is not null)
+            {
+                var updated = stack with { Quantity = (ushort)(stack.Quantity + quantity) };
+                UpdateItemQuantity(cmd, characterId, updated);
+                tx.Commit();
+                return updated;
+            }
+            if (FindEmptyBackpackCell(inventory) is not { } cell)
+                return null;
+            var inserted = InsertBackpackItem(cmd, characterId, inventory, itemId, cell, quantity);
+            tx.Commit();
+            return inserted;
+        }
+        catch (MySqlException ex)
+        {
+            Console.WriteLine($"Не удалось выдать квестовый предмет {itemId} персонажу {characterId}. Код MySQL {ex.Number}.");
+            return null;
+        }
+    }
+
     internal static bool TryAbandonQuest(int characterId, int questId) =>
         TryChangeQuest(characterId, questId, """
             DELETE FROM character_quests WHERE character_id = @id AND quest_id = @quest AND completed = FALSE
@@ -179,6 +216,24 @@ public partial class CharacterRepository
             if (LockSilver(cmd, characterId) is not { } balance || balance > int.MaxValue - quest.Reward)
                 return null;
 
+            if (quest.QuestItem != 0 && quest.QuestItemCount != 0)
+            {
+                var questInventory = ReadInventory(cmd, characterId, forUpdate: true);
+                var questItem = questInventory.FirstOrDefault(item => item.ItemId == quest.QuestItem
+                    && item.Quantity >= quest.QuestItemCount);
+                if (questItem is null)
+                    return null;
+                cmd.Parameters.Clear();
+                cmd.CommandText = questItem.Quantity == quest.QuestItemCount
+                    ? "DELETE FROM character_items WHERE character_id = @id AND slot = @slot"
+                    : "UPDATE character_items SET quantity = quantity - @quantity WHERE character_id = @id AND slot = @slot";
+                cmd.Parameters.AddWithValue("@id", characterId);
+                cmd.Parameters.AddWithValue("@slot", questItem.Slot);
+                if (questItem.Quantity != quest.QuestItemCount)
+                    cmd.Parameters.AddWithValue("@quantity", quest.QuestItemCount);
+                cmd.ExecuteNonQuery();
+            }
+
             cmd.CommandText = """
                 UPDATE character_quests SET completed = TRUE
                 WHERE character_id = @id AND quest_id = @quest AND kills >= @required AND completed = FALSE
@@ -189,6 +244,7 @@ public partial class CharacterRepository
                 return null;
 
             CharacterItem? rewardInventoryItem = null;
+            var rewardInventoryItems = new List<CharacterItem>();
             if (rewardItem != 0 && quest.RewardItemCount != 0)
             {
                 var inventory = ReadInventory(cmd, characterId, forUpdate: true);
@@ -198,6 +254,7 @@ public partial class CharacterRepository
                 {
                     rewardInventoryItem = stack with { Quantity = (ushort)(stack.Quantity + quest.RewardItemCount) };
                     UpdateItemQuantity(cmd, characterId, rewardInventoryItem);
+                    rewardInventoryItems.Add(rewardInventoryItem);
                 }
                 else
                 {
@@ -205,13 +262,37 @@ public partial class CharacterRepository
                         return null;
                     rewardInventoryItem = InsertBackpackItem(cmd, characterId, inventory, rewardItem, cell,
                         quest.RewardItemCount);
+                    rewardInventoryItems.Add(rewardInventoryItem);
+                    inventory.Add(rewardInventoryItem);
+                }
+
+                foreach (var (itemId, count) in quest.AdditionalRewardItems ?? [])
+                {
+                    var additionalStack = inventory.FirstOrDefault(item => item.ItemId == itemId
+                        && item.BackpackIndex < backpackCapacity
+                        && item.Quantity <= ushort.MaxValue - count);
+                    if (additionalStack is not null)
+                    {
+                        var updated = additionalStack with { Quantity = (ushort)(additionalStack.Quantity + count) };
+                        UpdateItemQuantity(cmd, characterId, updated);
+                        inventory[inventory.IndexOf(additionalStack)] = updated;
+                        rewardInventoryItems.Add(updated);
+                    }
+                    else
+                    {
+                        if (FindEmptyBackpackCell(inventory) is not { } additionalCell)
+                            return null;
+                        var inserted = InsertBackpackItem(cmd, characterId, inventory, itemId, additionalCell, count);
+                        inventory.Add(inserted);
+                        rewardInventoryItems.Add(inserted);
+                    }
                 }
             }
 
             int newBalance = checked(balance + quest.Reward);
             WriteSilver(cmd, characterId, newBalance);
             transaction.Commit();
-            return new QuestCompletionResult(newBalance, rewardInventoryItem);
+            return new QuestCompletionResult(newBalance, rewardInventoryItems);
         }
         catch (MySqlException ex)
         {

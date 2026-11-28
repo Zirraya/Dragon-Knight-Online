@@ -1,0 +1,6 @@
+MSBUILD : error MSB1001: неизвестный ключ.
+    Полная командная строка: 'C:\Program Files\dotnet\sdk\10.0.301\MSBuild.exe -maxcpucount --verbosity:m -tlp:default=auto --property:NuGetInteractive=false --restoreProperty:NuGetInteractive=false --restoreProperty:EnableDefaultCompileItems=false --restoreProperty:EnableDefaultEmbeddedResourceItems=false --restoreProperty:EnableDefaultNoneItems=false --nologo DragonKnightServer\DragonKnightServer.slnx --diag -consoleloggerparameters:Summary -restore -distributedlogger:Microsoft.DotNet.Cli.Commands.MSBuild.MSBuildLogger,C:\Program Files\dotnet\sdk\10.0.301\dotnet.dll*Microsoft.DotNet.Cli.Commands.MSBuild.MSBuildForwardingLogger,C:\Program Files\dotnet\sdk\10.0.301\dotnet.dll'
+  Параметры, добавленные файлами откликов:
+Ключ: --diag
+
+Для переключения синтаксиса введите "MSBuild -help"

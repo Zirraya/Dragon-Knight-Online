@@ -19,6 +19,7 @@ internal sealed partial class WorldSession(WorldCharacter character)
     private int experience = character.Experience;
     private int hitPoints = character.HitPoints;
     private int mana = character.Mana;
+    private int movementSpeed = character.MovementSpeed;
     private byte[]? quickbar = character.Quickbar;
     private CharacterItem? companion;
     private ushort? pendingBattleDragonSlot;
@@ -37,8 +38,42 @@ internal sealed partial class WorldSession(WorldCharacter character)
         Level = level,
         Experience = experience,
         HitPoints = hitPoints,
-        Mana = mana
+        Mana = mana,
+        MovementSpeed = movementSpeed
     };
+
+    internal byte[][] RefreshAdminChanges()
+    {
+        var state = CharacterRepository.GetAdminState(character.Id);
+        if (state is not { } current)
+            return [];
+
+        var packets = new List<byte[]>();
+        bool progressChanged = level != current.Level || experience != current.Experience
+            || hitPoints != current.HitPoints || mana != current.Mana;
+        bool speedChanged = movementSpeed != current.MovementSpeed;
+        level = current.Level;
+        experience = current.Experience;
+        hitPoints = current.HitPoints;
+        mana = current.Mana;
+        movementSpeed = current.MovementSpeed;
+        if (progressChanged)
+            packets.Add(WorldPackets.CreatePlayerProgress(CurrentCharacter));
+        if (speedChanged)
+            packets.Add(WorldPackets.CreatePlayerAttributes(CurrentCharacter));
+
+        var refreshed = CharacterRepository.RefreshInventory(character.Id);
+        if (!inventory.OrderBy(pair => pair.Key).Select(pair => pair.Value)
+            .SequenceEqual(refreshed.OrderBy(item => item.Slot)))
+        {
+            inventory.Clear();
+            foreach (var item in refreshed)
+                inventory[item.Slot] = item;
+            packets.Add(WorldPackets.CreateInventory(character.Id, silver, inventory.Values, Environment.TickCount));
+            packets.Add(GetDragonSlots());
+        }
+        return [.. packets];
+    }
 
     private byte[][] GainExperience(int amount)
     {
@@ -82,7 +117,8 @@ internal sealed partial class WorldSession(WorldCharacter character)
         position = nextPosition;
         ushort mode = BinaryPrimitives.ReadUInt16BigEndian(packet[21..]);
         moving = mode is not (0 or 1);
-        var update = WorldPackets.CreatePositionUpdate(IsMounted ? DragonId : character.Id, position, mode, mounted: IsMounted);
+        var update = WorldPackets.CreatePositionUpdate(IsMounted ? DragonId : character.Id, position, mode,
+            mounted: IsMounted, movementSpeed: character.MovementSpeed);
         var actorUpdates = UpdateNearbyWorldActors();
         return companion is not null && !IsMounted
             ? [update, WorldPackets.CreatePositionUpdate(DragonId, (position.X + 175, position.Y + 125, position.Z), mode), .. actorUpdates]
@@ -92,6 +128,7 @@ internal sealed partial class WorldSession(WorldCharacter character)
     internal IReadOnlyList<byte[]> UpdateNearbyWorldActors()
     {
         var packets = new List<byte[]>();
+        bool npcVisibilityChanged = false;
         foreach (var npc in npcs)
         {
             bool visible = visibleNpcs.Contains(npc.Id);
@@ -103,6 +140,7 @@ internal sealed partial class WorldSession(WorldCharacter character)
             {
                 visibleNpcs.Add(npc.Id);
                 packets.Add(WorldPackets.CreateNpcSpawn(npc));
+                npcVisibilityChanged = true;
             }
             else
             {
@@ -110,6 +148,9 @@ internal sealed partial class WorldSession(WorldCharacter character)
                 packets.Add(WorldPackets.CreateDespawn(npc.Id));
             }
         }
+
+        if (npcVisibilityChanged)
+            packets.AddRange(QuestStatePackets());
 
         var outOfRange = visibleCreatures.Values
             .Where(spawn => !WithinDistance(spawn.Position.X, spawn.Position.Y, DespawnDistance)).ToArray();
@@ -154,7 +195,8 @@ internal sealed partial class WorldSession(WorldCharacter character)
             return [];
 
         moving = false;
-        var idle = WorldPackets.CreatePositionUpdate(IsMounted ? DragonId : character.Id, position, 1, standing: true);
+        var idle = WorldPackets.CreatePositionUpdate(IsMounted ? DragonId : character.Id, position, 1,
+            standing: true, mounted: IsMounted, movementSpeed: character.MovementSpeed);
         return companion is not null && !IsMounted
             ? [idle, WorldPackets.CreatePositionUpdate(DragonId, (position.X + 175, position.Y + 125, position.Z), 1, standing: true)]
             : [idle];
@@ -529,7 +571,9 @@ internal sealed partial class WorldSession(WorldCharacter character)
             return item is null ? [] : UseDragonItem(item);
         }
 
-        var skills = IsMounted ? WorldPackets.DragonSkills : GetPlayerSkills(character.Template);
+        var skills = IsMounted
+            ? WorldPackets.DragonSkillsForItem(companion?.ItemId ?? 0)
+            : GetPlayerSkills(character.Template);
         if ((actorId != character.Id && (!IsMounted || actorId != DragonId)) || !skills.Contains(skill))
             return [];
 
@@ -561,17 +605,40 @@ internal sealed partial class WorldSession(WorldCharacter character)
         var experiencePackets = newHealth == 0
             ? GainExperience(Math.Max(1, creature.Template.Level * 5))
             : [];
-        var questMarkers = newHealth == 0 ? QuestStatePackets() : [];
-        var questJournal = newHealth == 0 ? QuestJournalPackets() : [];
-        if (newHealth == 0 && MonsterLoot.Roll(creature.Template.Id, Random.Shared.Next(100)) is { } drop
-            && CharacterRepository.TryStoreLoot(character.Id, drop, WorldPackets.BackpackPageSize * WorldPackets.BackpackPageCount)
-                is { } storedItem)
+        if (newHealth == 0)
         {
-            inventory[storedItem.Slot] = storedItem;
-            return [.. hit, .. experiencePackets, .. questJournal, .. questMarkers,
-                WorldPackets.CreateBackpackUpdate(character.Id, silver, (storedItem.BackpackIndex, storedItem))];
+            var storedItems = new List<CharacterItem>();
+            if (MonsterLoot.Roll(creature.Template.Id, Random.Shared.Next(100)) is { } drop
+                && CharacterRepository.TryStoreLoot(character.Id, drop,
+                    WorldPackets.BackpackPageSize * WorldPackets.BackpackPageCount) is { } storedLoot)
+                storedItems.Add(storedLoot);
+
+            var questItem = WorldQuests.ForFaction(faction)
+                .FirstOrDefault(quest => quest.Monster == creature.Template.Id
+                    && quest.QuestItem != 0
+                    && quests.TryGetValue(quest.Id, out var progress)
+                    && !progress.Completed
+                    && progress.Kills < Math.Max(1, (int)quest.QuestItemCount))
+                ?.QuestItem;
+            if (questItem is ushort itemId
+                && CharacterRepository.TryStoreLoot(character.Id, new LootDrop(itemId, ushort.MaxValue),
+                    WorldPackets.BackpackPageSize * WorldPackets.BackpackPageCount) is { } storedQuestItem)
+            {
+                AddQuestItemDrop(itemId);
+                storedItems.Add(storedQuestItem);
+            }
+
+            foreach (var item in storedItems)
+                inventory[item.Slot] = item;
+            var questMarkers = QuestStatePackets();
+            var questJournal = QuestJournalPackets();
+            if (storedItems.Count > 0)
+                return [.. hit, .. experiencePackets, .. questJournal, .. questMarkers,
+                    WorldPackets.CreateBackpackUpdate(character.Id, silver,
+                        storedItems.Select(item => (item.BackpackIndex, (CharacterItem?)item)).ToArray())];
+            return [.. hit, .. experiencePackets, .. questJournal, .. questMarkers];
         }
-        return [.. hit, .. experiencePackets, .. questJournal, .. questMarkers];
+        return [.. hit, .. experiencePackets];
     }
 
     internal byte[][] CollectCreatureRespawns(long now)
@@ -708,7 +775,8 @@ internal sealed partial class WorldSession(WorldCharacter character)
             {
                 packets.Add(WorldPackets.CreateDragonAttributes(DragonId, item.ItemId));
                 packets.Add(WorldPackets.CreateDragonLink(character.Id, DragonId));
-                packets.Add(WorldPackets.CreateLearnedSkills(DragonId, WorldPackets.DragonSkills));
+                packets.Add(WorldPackets.CreateLearnedSkills(DragonId,
+                    WorldPackets.DragonSkillsForItem(item.ItemId)));
             }
             packets.Add(WorldPackets.RefreshDragonItem(item));
         }
