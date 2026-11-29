@@ -172,6 +172,11 @@ public partial class CharacterRepository
             DELETE FROM character_quests WHERE character_id = @id AND quest_id = @quest AND completed = FALSE
             """);
 
+    internal static bool TryResetRepeatableQuest(int characterId, int questId) =>
+        TryChangeQuest(characterId, questId, """
+            DELETE FROM character_quests WHERE character_id = @id AND quest_id = @quest AND completed = TRUE
+            """);
+
     internal static bool TryCountQuestKill(int characterId, int questId, int previousKills) =>
         TryChangeQuest(characterId, questId, """
             UPDATE character_quests SET kills = kills + 1

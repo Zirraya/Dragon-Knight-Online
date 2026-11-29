@@ -325,7 +325,13 @@ internal sealed partial class WorldSession
             foreach (var rewardItem in result.Items)
                 inventory[rewardItem.Slot] = rewardItem;
             var experiencePackets = GainExperience(quest.EffectiveExperience);
-            quests[quest.Id] = progress with { Completed = true };
+            if (quest.Repeatable)
+            {
+                CharacterRepository.TryResetRepeatableQuest(character.Id, quest.Id);
+                quests.Remove(quest.Id);
+            }
+            else
+                quests[quest.Id] = progress with { Completed = true };
             var clearedMarkers = new List<byte[]>
             {
                 WorldPackets.CreateQuestMarker(NpcPopulation.IdOffset + quest.Giver, 0)
