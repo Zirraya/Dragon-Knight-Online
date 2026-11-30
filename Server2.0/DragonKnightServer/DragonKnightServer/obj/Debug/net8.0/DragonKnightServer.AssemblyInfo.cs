@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("DragonKnightServer")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+3ad5a21ddf4140ffcd3634f7f1b0aee625f177a9")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+b23aee8edd56ff432d93dd9086e81ef799e66bf2")]
 [assembly: System.Reflection.AssemblyProductAttribute("DragonKnightServer")]
 [assembly: System.Reflection.AssemblyTitleAttribute("DragonKnightServer")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

@@ -697,6 +697,46 @@ internal static partial class WorldPackets
             : packets;
     }
 
+    internal static byte[][] CreateMonsterHit(int attackerId, int targetId,
+        (int X, int Y, int Z) targetPosition, ushort skill, int damage, int remainingHealth,
+        int maximumHealth)
+    {
+        int tick = Environment.TickCount;
+        return
+        [
+            CreateSkillAction(attackerId, targetId, targetPosition, skill, 0xFF, tick, 1),
+            CreateSkillAction(attackerId, targetId, targetPosition, skill, 0xFE, tick, 0),
+            CreateSkillAction(attackerId, targetId, targetPosition, skill, 0xFD, tick, 0),
+            Build(Opcode.SkillHit, writer =>
+            {
+                WriteInt32(writer, targetId);
+                writer.Write((byte)0x0A);
+                WriteUInt16(writer, skill);
+                WriteInt32(writer, attackerId);
+                WritePosition(writer, targetPosition);
+                WriteInt32(writer, damage);
+                writer.Write(new byte[9]);
+                WriteInt32(writer, tick);
+            }),
+            Build(Opcode.AttributeChange, writer =>
+            {
+                WriteInt32(writer, targetId);
+                WriteUInt16(writer, 2);
+                WriteAttribute(writer, 0x0D, remainingHealth);
+                WriteAttribute(writer, 0x0F, maximumHealth);
+                writer.Write(tick);
+            })
+        ];
+    }
+
+    internal static byte[] CreateActorDeath(int targetId, int attackerId) =>
+        Build(Opcode.ActorDeath, writer =>
+        {
+            WriteInt32(writer, targetId);
+            WriteInt32(writer, attackerId);
+            WriteInt32(writer, Environment.TickCount);
+        });
+
     private static byte[] CreateSkillAction(int attackerId, int targetId, (int X, int Y, int Z) position,
         ushort skill, byte phase, int tick, int castTime) =>
         Build(Opcode.SkillAction, writer =>

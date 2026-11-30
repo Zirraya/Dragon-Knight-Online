@@ -58,9 +58,7 @@ internal sealed partial class WorldSession
             bool accepted = quests.TryGetValue(quest.Id, out var progress);
             bool ready = accepted && IsQuestReady(quest, progress);
             if (!accepted)
-            {
                 SetQuestMarkerState(states, giverId, 1);
-            }
             else if (quest.Finisher == quest.Giver)
                 SetQuestMarkerState(states, giverId, ready ? (byte)3 : (byte)2);
             else
@@ -170,9 +168,6 @@ internal sealed partial class WorldSession
             packets.AddRange(talkedQuestPackets);
             if (talkedQuest)
                 packets.AddRange(QuestJournalPackets());
-            packets.Add(WorldPackets.CreateQuestMarker(npcId, QuestMarkerState(rawId)));
-            if (talkedQuest)
-                packets.AddRange(QuestStatePackets());
             return [.. packets];
         }
 
@@ -227,33 +222,6 @@ internal sealed partial class WorldSession
             WorldPackets.CreateDragonEvolutionWindow(character.Id, dragon)];
     }
 
-    private byte QuestMarkerState(int rawNpcId)
-    {
-        bool available = false;
-        bool pending = false;
-        bool ready = false;
-        foreach (var quest in WorldQuests.ForFaction(faction))
-        {
-            if (!IsQuestUnlocked(quest)
-                || quests.TryGetValue(quest.Id, out var saved) && saved.Completed)
-                continue;
-
-            bool accepted = quests.TryGetValue(quest.Id, out var progress);
-            if (!accepted && quest.Giver == rawNpcId)
-                available = true;
-            else if (accepted && quest.Finisher == rawNpcId)
-            {
-                bool complete = IsQuestReady(quest, progress);
-                if (complete)
-                    ready = true;
-                else if (quest.Finisher == quest.Giver)
-                    pending = true;
-            }
-        }
-
-        return ready ? (byte)3 : available ? (byte)1 : pending ? (byte)2 : (byte)0;
-    }
-
     private WorldNpc? FindNpc(int clientNpcId) => npcs.FirstOrDefault(item =>
         item.Id == clientNpcId
         || item.Id == clientNpcId - 100_000
@@ -302,7 +270,6 @@ internal sealed partial class WorldSession
                 acceptedPackets.Add(WorldPackets.CreateBackpackUpdate(character.Id, silver,
                     [(item.BackpackIndex, (CharacterItem?)item)]));
             acceptedPackets.AddRange(QuestJournalPackets());
-            acceptedPackets.AddRange(QuestStatePackets());
             acceptedPackets.Add(WorldPackets.CloseNpcDialog());
             return [.. acceptedPackets];
         }
@@ -332,31 +299,16 @@ internal sealed partial class WorldSession
             }
             else
                 quests[quest.Id] = progress with { Completed = true };
-            var clearedMarkers = new List<byte[]>
-            {
-                WorldPackets.CreateQuestMarker(NpcPopulation.IdOffset + quest.Giver, 0)
-            };
-            if (quest.Finisher != quest.Giver)
-                clearedMarkers.Add(WorldPackets.CreateQuestMarker(NpcPopulation.IdOffset + quest.Finisher, 0));
             return [WorldPackets.CreateBackpackUpdate(character.Id, silver,
                     [.. result.Items.Select(item => (item.BackpackIndex, (CharacterItem?)item))]),
                 .. experiencePackets,
                 .. QuestJournalPackets(),
-                .. clearedMarkers,
-                .. QuestStatePackets(),
                 WorldPackets.CloseNpcDialog()];
         }
         if (opcode == Opcode.AbandonQuest && CharacterRepository.TryAbandonQuest(character.Id, quest.Id))
         {
             quests.Remove(quest.Id);
-            var clearedMarkers = new List<byte[]>
-            {
-                WorldPackets.CreateQuestMarker(NpcPopulation.IdOffset + quest.Giver, 0)
-            };
-            if (quest.Finisher != quest.Giver)
-                clearedMarkers.Add(WorldPackets.CreateQuestMarker(NpcPopulation.IdOffset + quest.Finisher, 0));
-            return [.. clearedMarkers,
-                .. QuestJournalPackets(), .. QuestStatePackets()];
+            return [.. QuestJournalPackets()];
         }
         return [];
     }

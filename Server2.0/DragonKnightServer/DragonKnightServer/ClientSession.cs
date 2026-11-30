@@ -265,12 +265,13 @@ public class ClientSession
             int have = 0;
             Task<int>? receive = null;
             Task satietyTick = Task.Delay(TimeSpan.FromMinutes(1));
+            Task monsterTick = Task.Delay(200);
             while (client.Connected)
             {
                 receive ??= stream.ReadAsync(buffer, have, buffer.Length - have);
                 if (world?.BattleDragonCastDelay is { } castDelay)
                 {
-                    await Task.WhenAny(receive, castDelay, satietyTick);
+                    await Task.WhenAny(receive, castDelay, satietyTick, monsterTick);
                     if (castDelay.IsCompletedSuccessfully)
                         await SendPackets(world.CompleteBattleDragonCast());
                     if (satietyTick.IsCompletedSuccessfully)
@@ -278,16 +279,26 @@ public class ClientSession
                         await SendPackets(world.RefreshDragonSatiety());
                         satietyTick = Task.Delay(TimeSpan.FromMinutes(1));
                     }
+                    if (monsterTick.IsCompletedSuccessfully)
+                    {
+                        await SendPackets(world.UpdateMonsters(Environment.TickCount64));
+                        monsterTick = Task.Delay(200);
+                    }
                     if (!receive.IsCompleted)
                         continue;
                 }
                 else if (world is not null && !receive.IsCompleted)
                 {
-                    await Task.WhenAny(receive, satietyTick);
+                    await Task.WhenAny(receive, satietyTick, monsterTick);
                     if (satietyTick.IsCompletedSuccessfully)
                     {
                         await SendPackets(world.RefreshDragonSatiety());
                         satietyTick = Task.Delay(TimeSpan.FromMinutes(1));
+                    }
+                    if (monsterTick.IsCompletedSuccessfully)
+                    {
+                        await SendPackets(world.UpdateMonsters(Environment.TickCount64));
+                        monsterTick = Task.Delay(200);
                     }
                     if (!receive.IsCompleted)
                         continue;

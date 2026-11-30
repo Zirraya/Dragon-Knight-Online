@@ -10,6 +10,8 @@ internal sealed partial class WorldSession(WorldCharacter character)
     private const int DespawnDistance = 15_000;
     private (int X, int Y, int Z) position = WorldPackets.StartingPosition(character);
     private readonly Dictionary<int, CreatureSpawn> visibleCreatures = [];
+    private readonly Dictionary<int, MonsterState> monsterStates = [];
+    private readonly HashSet<int> provokedCreatures = [];
     private readonly Dictionary<int, int> injuredCreatures = [];
     private readonly Dictionary<int, (CreatureSpawn Spawn, long CorpseUntil, long RespawnAt)> defeatedCreatures = [];
     private readonly IReadOnlyList<WorldNpc> npcs = NpcPopulation.ForMap(character.Map);
@@ -26,6 +28,7 @@ internal sealed partial class WorldSession(WorldCharacter character)
     private ushort? pendingFeedItemSlot;
     private bool positionChanged;
     private bool moving;
+    private long lastMonsterTick = Environment.TickCount64;
     private readonly Dictionary<int, QuestProgress> quests = character.Quests.ToDictionary(pair => pair.Key, pair => pair.Value);
     private readonly ushort faction = CharacterOrigins.ReadFaction(character.Appearance ?? []);
     private int DragonId => (IsMounted ? 0x007A0000 : 0x007B0000) + character.Id;
@@ -41,6 +44,13 @@ internal sealed partial class WorldSession(WorldCharacter character)
         Mana = mana,
         MovementSpeed = movementSpeed
     };
+
+    private sealed class MonsterState(CreatureSpawn spawn)
+    {
+        internal CreatureSpawn Spawn { get; } = spawn;
+        internal (int X, int Y, int Z) Position { get; set; } = spawn.Position;
+        internal long NextAttackAt { get; set; }
+    }
 
     internal byte[][] RefreshAdminChanges()
     {
@@ -153,10 +163,16 @@ internal sealed partial class WorldSession(WorldCharacter character)
             packets.AddRange(QuestStatePackets());
 
         var outOfRange = visibleCreatures.Values
-            .Where(spawn => !WithinDistance(spawn.Position.X, spawn.Position.Y, DespawnDistance)).ToArray();
+            .Where(spawn =>
+            {
+                var current = monsterStates.GetValueOrDefault(spawn.Id)?.Position ?? spawn.Position;
+                return !WithinDistance(current.X, current.Y, DespawnDistance);
+            }).ToArray();
         foreach (var spawn in outOfRange)
         {
             visibleCreatures.Remove(spawn.Id);
+            monsterStates.Remove(spawn.Id);
+            provokedCreatures.Remove(spawn.Id);
             packets.Add(WorldPackets.CreateDespawn(spawn.Id));
         }
 
@@ -172,6 +188,7 @@ internal sealed partial class WorldSession(WorldCharacter character)
     private byte[] ShowCreature(CreatureSpawn spawn)
     {
         visibleCreatures.Add(spawn.Id, spawn);
+        monsterStates[spawn.Id] = new MonsterState(spawn);
         return WorldPackets.CreateCreatureSpawn(spawn, injuredCreatures.GetValueOrDefault(spawn.Id, spawn.Template.HitPoints));
     }
 
@@ -587,6 +604,7 @@ internal sealed partial class WorldSession(WorldCharacter character)
             || Math.Abs((long)position.Z - creature.Position.Z) > airAttackDistance))
             return [];
 
+        provokedCreatures.Add(target);
         int remaining = injuredCreatures.GetValueOrDefault(target, creature.Template.HitPoints);
         // Test combat damage is five times the normal base values.
         int damage = Math.Min(remaining, IsMounted ? 1000 : 1000);
@@ -630,13 +648,12 @@ internal sealed partial class WorldSession(WorldCharacter character)
 
             foreach (var item in storedItems)
                 inventory[item.Slot] = item;
-            var questMarkers = QuestStatePackets();
             var questJournal = QuestJournalPackets();
             if (storedItems.Count > 0)
-                return [.. hit, .. experiencePackets, .. questJournal, .. questMarkers,
+                return [.. hit, .. experiencePackets, .. questJournal,
                     WorldPackets.CreateBackpackUpdate(character.Id, silver,
                         storedItems.Select(item => (item.BackpackIndex, (CharacterItem?)item)).ToArray())];
-            return [.. hit, .. experiencePackets, .. questJournal, .. questMarkers];
+            return [.. hit, .. experiencePackets, .. questJournal];
         }
         return [.. hit, .. experiencePackets];
     }
@@ -650,7 +667,11 @@ internal sealed partial class WorldSession(WorldCharacter character)
         foreach (var (id, defeated) in defeatedCreatures.ToArray())
         {
             if (defeated.CorpseUntil <= now && visibleCreatures.Remove(id))
+            {
+                monsterStates.Remove(id);
+                provokedCreatures.Remove(id);
                 packets.Add(WorldPackets.CreateDespawn(id));
+            }
 
             if (defeated.RespawnAt <= now)
             {
@@ -659,6 +680,61 @@ internal sealed partial class WorldSession(WorldCharacter character)
                 if (WithinDistance(spawn.Position.X, spawn.Position.Y, SpawnDistance))
                     packets.Add(ShowCreature(spawn));
             }
+        }
+        return packets.ToArray();
+    }
+
+    internal byte[][] UpdateMonsters(long now)
+    {
+        if (hitPoints <= 0 || monsterStates.Count == 0)
+            return [];
+
+        long elapsed = Math.Clamp(now - lastMonsterTick, 1, 1_000);
+        lastMonsterTick = now;
+        var packets = new List<byte[]>();
+        foreach (var state in monsterStates.Values.ToArray())
+        {
+            if (hitPoints <= 0)
+                break;
+            if (!visibleCreatures.ContainsKey(state.Spawn.Id) || defeatedCreatures.ContainsKey(state.Spawn.Id))
+                continue;
+
+            var behavior = state.Spawn.Template.Combat;
+            long dx = (long)position.X - state.Position.X;
+            long dy = (long)position.Y - state.Position.Y;
+            double distance = Math.Sqrt(dx * dx + dy * dy);
+
+            bool provoked = provokedCreatures.Contains(state.Spawn.Id);
+            bool shouldChase = provoked || behavior.Aggressive
+                && distance <= behavior.AggroDistance;
+            if (shouldChase && distance > behavior.AttackDistance)
+            {
+                double step = 900 * elapsed / 1_000d;
+                double factor = Math.Min(1d, step / distance);
+                state.Position = (state.Position.X + (int)Math.Round(dx * factor),
+                    state.Position.Y + (int)Math.Round(dy * factor), state.Position.Z);
+                packets.Add(WorldPackets.CreatePositionUpdate(state.Spawn.Id, state.Position, 3,
+                    movementSpeed: 900));
+                continue;
+            }
+
+            if (!IsMounted && (behavior.Aggressive || provoked) && distance <= behavior.AttackDistance)
+            {
+                if (now < state.NextAttackAt)
+                    continue;
+
+                int damage = Math.Min(hitPoints, behavior.DamageForLevel(state.Spawn.Template.Level));
+                int remaining = hitPoints - damage;
+                hitPoints = remaining;
+                state.NextAttackAt = now + behavior.AttackIntervalMs;
+                int maximumHealth = CharacterProgression.For(character.Template, level).HitPoints;
+                packets.AddRange(WorldPackets.CreateMonsterHit(state.Spawn.Id, character.Id, position,
+                    behavior.AttackSkill, damage, remaining, maximumHealth));
+                if (remaining == 0)
+                    packets.Add(WorldPackets.CreateActorDeath(character.Id, state.Spawn.Id));
+                continue;
+            }
+
         }
         return packets.ToArray();
     }

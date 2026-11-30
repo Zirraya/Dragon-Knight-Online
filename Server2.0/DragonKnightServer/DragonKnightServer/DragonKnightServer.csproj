@@ -16,6 +16,7 @@
     <EmbeddedResource Include="WorldCreatures.tsv" LogicalName="WorldCreatures.tsv" />
     <EmbeddedResource Include="AirCreatures.tsv" LogicalName="AirCreatures.tsv" />
     <EmbeddedResource Include="MonsterLoot.tsv" LogicalName="MonsterLoot.tsv" />
+    <EmbeddedResource Include="MonsterBehavior.tsv" LogicalName="MonsterBehavior.tsv" />
   </ItemGroup>
 
 </Project>
